@@ -473,10 +473,11 @@ system prompt, so even small reviews consume measurable quota.
 
 The `gemini-model-policy.json` catalog lists approved `agy` model IDs, which
 carry an effort suffix, with release dates. The `pro`/`hard` tier selects
-`gemini-3.8-flash-high`; `flash`/`routine` selects the second older approved
-release. Since 2026-11-15 `agy` offers only Gemini 3.8 Flash, so 3.7 and 3.6
-are marked not included and routine uses `routine_fallback_model`,
-`gemini-3.8-flash-medium`. A fallback must be the hard model's own release at
+`gemini-4-hydrogen-high`; `flash`/`routine` selects the second older approved
+release. Since 2026-12-02 `agy` offers only Gemini 4 Hydrogen (low, medium,
+high, xhigh), so the 3.x releases are marked not included and routine uses
+`routine_fallback_model`, `gemini-4-hydrogen-medium`. Hydrogen's
+`released_on` is the date it was first seen in `agy models`. A fallback must be the hard model's own release at
 another effort; it is used only when two older releases are not approved, and
 may also be named by full ID. The tier names are kept for consumer
 compatibility and do not imply the model family. `explicit_only_models`

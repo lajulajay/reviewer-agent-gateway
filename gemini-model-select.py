@@ -7,8 +7,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
-# agy model IDs carry a reasoning-effort suffix, e.g. gemini-3.8-flash-high.
-MODEL_ID = re.compile(r"gemini-[0-9]+(?:\.[0-9]+)?-(?:pro|flash)-(?:low|medium|high)")
+# agy model IDs carry a reasoning-effort suffix, e.g. gemini-4-hydrogen-high.
+MODEL_ID = re.compile(r"gemini-[0-9]+(?:\.[0-9]+)?-(?:pro|flash|hydrogen)-(?:low|medium|high|xhigh)")
 
 def select(policy_path: Path, requested: str) -> str:
     policy = json.loads(policy_path.read_text())

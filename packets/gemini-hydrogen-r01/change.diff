@@ -1,0 +1,122 @@
+diff --git a/README.md b/README.md
+index 0f51d56..758d2ec 100644
+--- a/README.md
++++ b/README.md
+@@ -473,10 +473,11 @@ system prompt, so even small reviews consume measurable quota.
+ 
+ The `gemini-model-policy.json` catalog lists approved `agy` model IDs, which
+ carry an effort suffix, with release dates. The `pro`/`hard` tier selects
+-`gemini-3.8-flash-high`; `flash`/`routine` selects the second older approved
+-release. Since 2026-11-15 `agy` offers only Gemini 3.8 Flash, so 3.7 and 3.6
+-are marked not included and routine uses `routine_fallback_model`,
+-`gemini-3.8-flash-medium`. A fallback must be the hard model's own release at
++`gemini-4-hydrogen-high`; `flash`/`routine` selects the second older approved
++release. Since 2026-12-02 `agy` offers only Gemini 4 Hydrogen (low, medium,
++high, xhigh), so the 3.x releases are marked not included and routine uses
++`routine_fallback_model`, `gemini-4-hydrogen-medium`. Hydrogen's
++`released_on` is the date it was first seen in `agy models`. A fallback must be the hard model's own release at
+ another effort; it is used only when two older releases are not approved, and
+ may also be named by full ID. The tier names are kept for consumer
+ compatibility and do not imply the model family. `explicit_only_models`
+diff --git a/gemini-model-policy.json b/gemini-model-policy.json
+index 026c727..8c8b7fb 100644
+--- a/gemini-model-policy.json
++++ b/gemini-model-policy.json
+@@ -1,9 +1,10 @@
+ {
+-  "hard_model": "gemini-3.8-flash-high",
++  "hard_model": "gemini-4-hydrogen-high",
+   "routine_two_releases_down_scope": "all_models",
+-  "routine_fallback_model": "gemini-3.8-flash-medium",
++  "routine_fallback_model": "gemini-4-hydrogen-medium",
+   "models_newest_first": [
+-    {"id": "gemini-3.8-flash-high", "released_on": "2026-09-02", "included_no_credits": true},
++    {"id": "gemini-4-hydrogen-high", "released_on": "2026-12-02", "included_no_credits": true},
++    {"id": "gemini-3.8-flash-high", "released_on": "2026-09-02", "included_no_credits": false},
+     {"id": "gemini-3.7-flash-high", "released_on": "2026-08-13", "included_no_credits": false},
+     {"id": "gemini-3.6-flash-high", "released_on": "2026-07-21", "included_no_credits": false}
+   ],
+diff --git a/gemini-model-select.py b/gemini-model-select.py
+index f0ccae3..dabdfa9 100644
+--- a/gemini-model-select.py
++++ b/gemini-model-select.py
+@@ -7,8 +7,8 @@ import sys
+ from datetime import date
+ from pathlib import Path
+ 
+-# agy model IDs carry a reasoning-effort suffix, e.g. gemini-3.8-flash-high.
+-MODEL_ID = re.compile(r"gemini-[0-9]+(?:\.[0-9]+)?-(?:pro|flash)-(?:low|medium|high)")
++# agy model IDs carry a reasoning-effort suffix, e.g. gemini-4-hydrogen-high.
++MODEL_ID = re.compile(r"gemini-[0-9]+(?:\.[0-9]+)?-(?:pro|flash|hydrogen)-(?:low|medium|high|xhigh)")
+ 
+ def select(policy_path: Path, requested: str) -> str:
+     policy = json.loads(policy_path.read_text())
+diff --git a/tests/test_gemini_model_select.py b/tests/test_gemini_model_select.py
+index dec59ff..8b0a054 100644
+--- a/tests/test_gemini_model_select.py
++++ b/tests/test_gemini_model_select.py
+@@ -31,8 +31,24 @@ class GeminiModelSelectTests(unittest.TestCase):
+ 
+     def test_checked_in_policy_selects_available_models(self):
+         policy = ROOT / "gemini-model-policy.json"
+-        self.assertEqual(selector.select(policy, "hard"), "gemini-3.8-flash-high")
+-        self.assertEqual(selector.select(policy, "routine"), "gemini-3.8-flash-medium")
++        self.assertEqual(selector.select(policy, "hard"), "gemini-4-hydrogen-high")
++        self.assertEqual(selector.select(policy, "routine"), "gemini-4-hydrogen-medium")
++        for gone in ("gemini-3.8-flash-high", "gemini-3.8-flash-medium"):  # no longer offered by agy (2026-12-02)
++            with self.subTest(gone=gone):
++                with self.assertRaises(ValueError):
++                    selector.select(policy, gone)
++
++    def test_hydrogen_ids_and_xhigh_effort_are_valid(self):
++        rows = [{"id": "gemini-4-hydrogen-xhigh", "released_on": "2026-12-02", "included_no_credits": True}, *ROWS]
++        self.assertEqual(
++            self.select("routine", hard_model="gemini-4-hydrogen-xhigh", models_newest_first=rows,
++                        routine_fallback_model="gemini-4-hydrogen-low"),
++            "gemini-4-hydrogen-low",
++        )
++        for bad in ("gemini-4-hydrogen-max", "gemini-4-helium-high", "gemini-4-hydrogen"):
++            with self.subTest(bad=bad):
++                with self.assertRaises(ValueError):
++                    self.select("hard", routine_fallback_model=bad)
+ 
+     def test_routine_without_fallback_fails_closed(self):
+         with self.assertRaisesRegex(ValueError, "fewer than two older"):
+diff --git a/tests/wrapper-failure-smoke.zsh b/tests/wrapper-failure-smoke.zsh
+index 14865a2..b9313be 100755
+--- a/tests/wrapper-failure-smoke.zsh
++++ b/tests/wrapper-failure-smoke.zsh
+@@ -309,26 +309,26 @@ gemini_fails() {
+ }
+ : > "$agy_marker"
+ gemini gemini-hard.json env AGY_TEST_MODE=success >/dev/null
+-grep -F -- '--model gemini-3.8-flash-high' "$agy_marker" >/dev/null
++grep -F -- '--model gemini-4-hydrogen-high' "$agy_marker" >/dev/null
+ grep -F -- 'Safe packet fixture.' "$agy_marker" >/dev/null
+ jq -e '.reviewer_metadata | .cli == "agy" and .cli_version == "1.2.15" and .requested_model == "pro"
+-  and .preflight_selected_model == "gemini-3.8-flash-high" and .resolved_models == ["gemini-3.8-flash-high"]
++  and .preflight_selected_model == "gemini-4-hydrogen-high" and .resolved_models == ["gemini-4-hydrogen-high"]
+   and .conversation_id == "conv-test" and .quota_remaining_before == 0.9 and .denied_tool_calls == []' \
+   "$test_root/.collab/gemini-hard.json" >/dev/null
+ jq -e '.response | endswith("VERDICT: ACCEPT")' "$test_root/.collab/gemini-hard.json" >/dev/null
+ [[ -s "$test_root/.collab/gemini-hard.json.sha256" ]]
+ 
+ GEMINI_MODEL=flash gemini gemini-routine.json env AGY_TEST_MODE=success >/dev/null
+-grep -F -- '--model gemini-3.8-flash-medium' "$agy_marker" >/dev/null
+-GEMINI_MODEL=gemini-3.8-flash-medium gemini gemini-explicit-medium.json env AGY_TEST_MODE=success >/dev/null
+-grep -F -- '--model gemini-3.8-flash-medium' "$agy_marker" >/dev/null
++grep -F -- '--model gemini-4-hydrogen-medium' "$agy_marker" >/dev/null
++GEMINI_MODEL=gemini-4-hydrogen-medium gemini gemini-explicit-medium.json env AGY_TEST_MODE=success >/dev/null
++grep -F -- '--model gemini-4-hydrogen-medium' "$agy_marker" >/dev/null
+ 
+ # Denied tool attempts go through the real hook script and are recorded.
+ gemini gemini-tool.json env AGY_TEST_MODE=tool >/dev/null
+ jq -e '.reviewer_metadata.denied_tool_calls == ["run_command"]' "$test_root/.collab/gemini-tool.json" >/dev/null
+ 
+-gemini_fails 74 gemini-mismatch.json env AGY_TEST_MODE=success AGY_MOCK_RESOLVED=gemini-3.7-flash-high
+-GEMINI_MODEL=gemini-3.8-flash-low gemini_fails 78 gemini-unapproved.json env AGY_TEST_MODE=success
++gemini_fails 74 gemini-mismatch.json env AGY_TEST_MODE=success AGY_MOCK_RESOLVED=gemini-4-hydrogen-medium
++GEMINI_MODEL=gemini-4-hydrogen-low gemini_fails 78 gemini-unapproved.json env AGY_TEST_MODE=success
+ gemini_fails 78 gemini-apikey.json env AGY_TEST_MODE=success GEMINI_API_KEY=test
+ gemini_fails 70 gemini-error.json env AGY_TEST_MODE=error
+ jq -e '.reason | contains("AGY_ERROR: simulated model failure")' "$test_root/.collab/gemini-error.diagnostic.json" >/dev/null

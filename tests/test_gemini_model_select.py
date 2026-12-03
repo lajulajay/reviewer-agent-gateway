@@ -31,8 +31,24 @@ class GeminiModelSelectTests(unittest.TestCase):
 
     def test_checked_in_policy_selects_available_models(self):
         policy = ROOT / "gemini-model-policy.json"
-        self.assertEqual(selector.select(policy, "hard"), "gemini-3.8-flash-high")
-        self.assertEqual(selector.select(policy, "routine"), "gemini-3.8-flash-medium")
+        self.assertEqual(selector.select(policy, "hard"), "gemini-4-hydrogen-high")
+        self.assertEqual(selector.select(policy, "routine"), "gemini-4-hydrogen-medium")
+        for gone in ("gemini-3.8-flash-high", "gemini-3.8-flash-medium"):  # no longer offered by agy (2026-12-02)
+            with self.subTest(gone=gone):
+                with self.assertRaises(ValueError):
+                    selector.select(policy, gone)
+
+    def test_hydrogen_ids_and_xhigh_effort_are_valid(self):
+        rows = [{"id": "gemini-4-hydrogen-xhigh", "released_on": "2026-12-02", "included_no_credits": True}, *ROWS]
+        self.assertEqual(
+            self.select("routine", hard_model="gemini-4-hydrogen-xhigh", models_newest_first=rows,
+                        routine_fallback_model="gemini-4-hydrogen-low"),
+            "gemini-4-hydrogen-low",
+        )
+        for bad in ("gemini-4-hydrogen-max", "gemini-4-helium-high", "gemini-4-hydrogen"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.select("hard", routine_fallback_model=bad)
 
     def test_routine_without_fallback_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "fewer than two older"):

@@ -309,26 +309,26 @@ gemini_fails() {
 }
 : > "$agy_marker"
 gemini gemini-hard.json env AGY_TEST_MODE=success >/dev/null
-grep -F -- '--model gemini-3.8-flash-high' "$agy_marker" >/dev/null
+grep -F -- '--model gemini-4-hydrogen-high' "$agy_marker" >/dev/null
 grep -F -- 'Safe packet fixture.' "$agy_marker" >/dev/null
 jq -e '.reviewer_metadata | .cli == "agy" and .cli_version == "1.2.15" and .requested_model == "pro"
-  and .preflight_selected_model == "gemini-3.8-flash-high" and .resolved_models == ["gemini-3.8-flash-high"]
+  and .preflight_selected_model == "gemini-4-hydrogen-high" and .resolved_models == ["gemini-4-hydrogen-high"]
   and .conversation_id == "conv-test" and .quota_remaining_before == 0.9 and .denied_tool_calls == []' \
   "$test_root/.collab/gemini-hard.json" >/dev/null
 jq -e '.response | endswith("VERDICT: ACCEPT")' "$test_root/.collab/gemini-hard.json" >/dev/null
 [[ -s "$test_root/.collab/gemini-hard.json.sha256" ]]
 
 GEMINI_MODEL=flash gemini gemini-routine.json env AGY_TEST_MODE=success >/dev/null
-grep -F -- '--model gemini-3.8-flash-medium' "$agy_marker" >/dev/null
-GEMINI_MODEL=gemini-3.8-flash-medium gemini gemini-explicit-medium.json env AGY_TEST_MODE=success >/dev/null
-grep -F -- '--model gemini-3.8-flash-medium' "$agy_marker" >/dev/null
+grep -F -- '--model gemini-4-hydrogen-medium' "$agy_marker" >/dev/null
+GEMINI_MODEL=gemini-4-hydrogen-medium gemini gemini-explicit-medium.json env AGY_TEST_MODE=success >/dev/null
+grep -F -- '--model gemini-4-hydrogen-medium' "$agy_marker" >/dev/null
 
 # Denied tool attempts go through the real hook script and are recorded.
 gemini gemini-tool.json env AGY_TEST_MODE=tool >/dev/null
 jq -e '.reviewer_metadata.denied_tool_calls == ["run_command"]' "$test_root/.collab/gemini-tool.json" >/dev/null
 
-gemini_fails 74 gemini-mismatch.json env AGY_TEST_MODE=success AGY_MOCK_RESOLVED=gemini-3.7-flash-high
-GEMINI_MODEL=gemini-3.8-flash-low gemini_fails 78 gemini-unapproved.json env AGY_TEST_MODE=success
+gemini_fails 74 gemini-mismatch.json env AGY_TEST_MODE=success AGY_MOCK_RESOLVED=gemini-4-hydrogen-medium
+GEMINI_MODEL=gemini-4-hydrogen-low gemini_fails 78 gemini-unapproved.json env AGY_TEST_MODE=success
 gemini_fails 78 gemini-apikey.json env AGY_TEST_MODE=success GEMINI_API_KEY=test
 gemini_fails 70 gemini-error.json env AGY_TEST_MODE=error
 jq -e '.reason | contains("AGY_ERROR: simulated model failure")' "$test_root/.collab/gemini-error.diagnostic.json" >/dev/null
