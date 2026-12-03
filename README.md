@@ -303,6 +303,15 @@ and replaces only the model call with `api-call.py`:
   outside every repository; a malformed line refuses all calls rather than
   guessing). Output ceilings include reasoning tokens on both APIs as
   documented by the providers; confirm when changing models.
+- **Reasoning effort.** A tier's `reasoning_effort` is sent as
+  `reasoning.effort` (responses) or top-level `reasoning_effort`
+  (chat-completions, only if the policy declares `"effort_param":
+  "reasoning_effort"`; otherwise the call is refused before sending). Moonshot's K3 models take low/high/max and default to
+  max when it is absent; K2.6 has no effort control, so its tier sets none.
+  Because reasoning shares the output ceiling, a long packet can end with
+  `finish_reason 'length'` before the answer (5 of 12 Kimi calls through
+  2026-12-02); Kimi tiers allow 64,000 output tokens and the hard tier sends
+  `high`.
 - **Exit codes.** `api-call.py` creates a marker immediately before sending.
   Without the marker, the wrapper exits 64, 78 or 79 (nothing was sent; the
   dispatcher may fail over). With it, any failure is 70 (the request may have

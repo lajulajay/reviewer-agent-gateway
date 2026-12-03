@@ -1,0 +1,198 @@
+diff --git a/README.md b/README.md
+index 758d2ec..7f7dd4f 100644
+--- a/README.md
++++ b/README.md
+@@ -303,6 +303,15 @@ and replaces only the model call with `api-call.py`:
+   outside every repository; a malformed line refuses all calls rather than
+   guessing). Output ceilings include reasoning tokens on both APIs as
+   documented by the providers; confirm when changing models.
++- **Reasoning effort.** A tier's `reasoning_effort` is sent as
++  `reasoning.effort` (responses) or top-level `reasoning_effort`
++  (chat-completions, only if the policy declares `"effort_param":
++  "reasoning_effort"`; otherwise the call is refused before sending). Moonshot's K3 models take low/high/max and default to
++  max when it is absent; K2.6 has no effort control, so its tier sets none.
++  Because reasoning shares the output ceiling, a long packet can end with
++  `finish_reason 'length'` before the answer (5 of 12 Kimi calls through
++  2026-12-02); Kimi tiers allow 64,000 output tokens and the hard tier sends
++  `high`.
+ - **Exit codes.** `api-call.py` creates a marker immediately before sending.
+   Without the marker, the wrapper exits 64, 78 or 79 (nothing was sent; the
+   dispatcher may fail over). With it, any failure is 70 (the request may have
+diff --git a/api-call.py b/api-call.py
+index cc5d4d4..bde0181 100644
+--- a/api-call.py
++++ b/api-call.py
+@@ -6,7 +6,11 @@
+ POLICY_JSON's "api" object names the endpoint style ("openai-responses" or
+ "chat-completions"), https base URL, Keychain service holding the key, spend
+ cap and ledger name, and per-tier model, effort, max output tokens and list
+-prices (USD per 1M tokens). No tools are offered to the model.
++prices (USD per 1M tokens). No tools are offered to the model. A tier's
++reasoning_effort is sent as `reasoning.effort` (responses) or top-level
++`reasoning_effort` (chat-completions, only when the policy declares
++"effort_param": "reasoning_effort"); leave it out for a model that rejects
++it. Hidden reasoning counts toward max output tokens.
+ 
+ Key handling: read from the macOS Keychain inside this process, validated
+ without being echoed, sent only in the Authorization header of one request to
+@@ -111,7 +115,7 @@ def load(policy_path, tier):
+             "style": api["style"], "base_url": api["base_url"].rstrip("/"),
+             "keychain_service": api["keychain_service"], "ledger": api["ledger"],
+             "cap_micro": math.floor(_positive(api["spend_cap_usd"], "spend_cap_usd") * MICRO),
+-            "model": t["model"], "effort": t.get("reasoning_effort"),
++            "model": t["model"], "effort": t.get("reasoning_effort"), "effort_param": api.get("effort_param"),
+             "max_output_tokens": int(_positive(t["max_output_tokens"], "max_output_tokens")),
+             "usd_in": _positive(t["usd_per_1m_input"], "usd_per_1m_input"),
+             "usd_out": _positive(t["usd_per_1m_output"], "usd_per_1m_output"),
+@@ -120,6 +124,11 @@ def load(policy_path, tier):
+         raise Refusal(78, f"API review policy is incomplete for tier {tier!r}: {exc}")
+     if cfg["style"] not in ("openai-responses", "chat-completions"):
+         raise Refusal(78, f"unknown API style {cfg['style']!r}")
++    # Chat-completions effort was once ignored; sending it now needs the policy to say the provider accepts it,
++    # so an old policy's ignored effort cannot turn into an HTTP 400 after the request is sent.
++    if cfg["style"] == "chat-completions" and cfg["effort"] and cfg["effort_param"] != "reasoning_effort":
++        raise Refusal(78, f"tier {tier!r} sets reasoning_effort but the chat-completions policy does not declare "
++                          "\"effort_param\": \"reasoning_effort\"; remove the effort for models that reject it")
+     url = urllib.parse.urlsplit(cfg["base_url"])
+     if url.scheme != "https" or not url.hostname:
+         raise Refusal(78, "API base_url must be an https URL with a host")
+@@ -235,6 +244,10 @@ def build(cfg, text):
+         return cfg["base_url"] + "/responses", body
+     body = {"model": cfg["model"], "messages": [{"role": "user", "content": text}],
+             "max_tokens": cfg["max_output_tokens"], "n": 1, "stream": True}
++    # Top-level `reasoning_effort` (Moonshot K3: low/high/max, default max), only with the policy's
++    # "effort_param" (checked in load). Omit the tier's effort for models that reject it (Moonshot K2.6).
++    if cfg["effort"]:
++        body["reasoning_effort"] = cfg["effort"]
+     return cfg["base_url"] + "/chat/completions", body
+ 
+ 
+@@ -329,6 +342,10 @@ def parse(cfg, data):
+             or ch.get("finish_reason") in ("tool_calls", "function_call")
+         if has_tool:
+             problem = "tool call in reply"
++        elif ch.get("finish_reason") == "length" and problem is None:
++            # Reasoning tokens count toward max_tokens, so a long packet can end before the answer.
++            problem = ("finish_reason 'length': the output limit was reached (reasoning counts toward it); "
++                       "raise the tier's max_output_tokens or lower its reasoning_effort, or split the packet")
+         elif ch.get("finish_reason") != "stop" and problem is None:
+             problem = f"finish_reason {ch.get('finish_reason')!r}"
+     text = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+diff --git a/kimi-model-policy.json b/kimi-model-policy.json
+index b70dbc8..fddf3ca 100644
+--- a/kimi-model-policy.json
++++ b/kimi-model-policy.json
+@@ -1,19 +1,38 @@
+ {
+   "route": "api",
+   "tiers": {
+-    "hard": {"model": "kimi-code/k3", "reasoning_effort": "high"},
+-    "routine": {"model": "kimi-code/kimi-for-coding", "reasoning_effort": "low"}
++    "hard": {
++      "model": "kimi-code/k3",
++      "reasoning_effort": "high"
++    },
++    "routine": {
++      "model": "kimi-code/kimi-for-coding",
++      "reasoning_effort": "low"
++    }
+   },
+   "api": {
+     "style": "chat-completions",
++    "effort_param": "reasoning_effort",
+     "base_url": "https://api.moonshot.ai/v1",
+     "keychain_service": "reviewer-gateway-moonshot",
+     "ledger": "moonshot",
+     "spend_cap_usd": 10,
+     "prices_checked": "2026-11-20, third-party trackers; sponsor to confirm",
++    "notes": "Reasoning counts toward max_output_tokens (Moonshot thinking-model guide, 2026-12-03). kimi-k3.1-pro takes reasoning_effort low/high/max (default max); kimi-k2.6 has no effort control (thinking on by default), so its tier sets none and gets a larger output limit.",
+     "tiers": {
+-      "hard": {"model": "kimi-k3.1-pro", "max_output_tokens": 32000, "usd_per_1m_input": 2.0, "usd_per_1m_output": 10.0},
+-      "routine": {"model": "kimi-k2.6", "max_output_tokens": 32000, "usd_per_1m_input": 0.95, "usd_per_1m_output": 4.0}
++      "hard": {
++        "model": "kimi-k3.1-pro",
++        "reasoning_effort": "high",
++        "max_output_tokens": 64000,
++        "usd_per_1m_input": 2.0,
++        "usd_per_1m_output": 10.0
++      },
++      "routine": {
++        "model": "kimi-k2.6",
++        "max_output_tokens": 64000,
++        "usd_per_1m_input": 0.95,
++        "usd_per_1m_output": 4.0
++      }
+     }
+   }
+ }
+diff --git a/tests/test_api_call.py b/tests/test_api_call.py
+index 222a1a9..5b5fc4b 100644
+--- a/tests/test_api_call.py
++++ b/tests/test_api_call.py
+@@ -40,8 +40,11 @@ def policy(style="openai-responses", cap=18.0, **tier):
+     t = {"model": "gpt-6.1-sol", "reasoning_effort": "high", "max_output_tokens": 1000,
+          "usd_per_1m_input": 2.0, "usd_per_1m_output": 10.0}
+     t.update(tier)
+-    return {"api": {"style": style, "base_url": "https://api.example.test/v1", "keychain_service": "svc",
+-                    "ledger": "test", "spend_cap_usd": cap, "tiers": {"hard": t}}}
++    p = {"api": {"style": style, "base_url": "https://api.example.test/v1", "keychain_service": "svc",
++                 "ledger": "test", "spend_cap_usd": cap, "tiers": {"hard": t}}}
++    if style == "chat-completions":
++        p["api"]["effort_param"] = "reasoning_effort"
++    return p
+ 
+ 
+ GOOD = ("The packet is internally consistent and the proposed boundary is testable. " * 8 + "\n\nATTESTATION: all actionable findings and conditions are labeled.\n\nVERDICT: ACCEPT")
+@@ -215,6 +218,52 @@ class ApiCallTest(unittest.TestCase):
+             self.assertEqual(self.call(policy("chat-completions"), Resp(sse(*chat_chunks()))), 70)
+         self.assertIn("TimeoutError", self.err)
+ 
++    def test_chat_request_sends_reasoning_effort_only_when_the_tier_sets_one(self):
++        reply = {"model": "k", "choices": [{"finish_reason": "stop", "message": {"content": GOOD}}],
++                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
++        self.assertEqual(self.call(policy("chat-completions"), reply), 0)
++        self.assertEqual(self.sent[0][2]["reasoning_effort"], "high")
++        self.assertNotIn("reasoning", self.sent[0][2])
++        self.sent.clear()
++        self.assertEqual(self.call(policy("chat-completions", reasoning_effort=None), reply), 0)
++        self.assertNotIn("reasoning_effort", self.sent[0][2])
++
++    def test_chat_effort_without_declared_param_is_refused_before_sending(self):
++        p = policy("chat-completions")
++        del p["api"]["effort_param"]
++        self.assertEqual(self.call(p, {}), 78)
++        self.assertEqual(self.sent, [])
++        self.assertFalse(self.marker.exists())
++        self.assertIn("effort_param", self.err)
++
++    def test_chat_length_names_the_policy_fix_without_reply_text(self):
++        secret_text = "REPLY-CONTROLLED-7f3a"
++        self.assertEqual(self.call(policy("chat-completions"),
++                                   Resp(sse(*chat_chunks(text=secret_text, finish="length")))), 70)
++        self.assertIn("output limit was reached", self.err)
++        self.assertIn("max_output_tokens", self.err)
++        self.assertNotIn(secret_text, self.err)
++        meta = self.base / "meta.json"
++        self.assertFalse(meta.exists() and secret_text in meta.read_text())
++
++    def test_checked_in_kimi_policy_builds_the_intended_requests(self):
++        cfgs = {t: api.load(str(ROOT / "kimi-model-policy.json"), t) for t in ("hard", "routine")}
++        hard = api.build(cfgs["hard"], "prompt")[1]
++        routine = api.build(cfgs["routine"], "prompt")[1]
++        self.assertEqual((hard["model"], hard["reasoning_effort"], hard["max_tokens"]), ("kimi-k3.1-pro", "high", 64000))
++        self.assertEqual((routine["model"], routine["max_tokens"]), ("kimi-k2.6", 64000))
++        self.assertNotIn("reasoning_effort", routine)  # K2.6 rejects it; K3 would default to max without it
++
++    def test_bound_at_the_kimi_ceiling_reserves_and_refuses_at_the_cap(self):
++        reply = {"model": "k", "choices": [{"finish_reason": "stop", "message": {"content": GOOD}}],
++                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
++        p = policy("chat-completions", max_output_tokens=64000, usd_per_1m_output=10.0)
++        self.assertEqual(self.call(p, reply), 0)
++        reserved = next(e for e in self.entries() if e["kind"] == "reserve")["micro_usd"]
++        self.assertGreaterEqual(reserved, 64000 * 10)  # $0.64 of output alone, in micro-dollars
++        self.assertEqual(self.call(policy("chat-completions", cap=0.5, max_output_tokens=64000,
++                                          usd_per_1m_output=10.0), reply), 79)
++
+     def test_chat_request_asks_for_one_choice(self):
+         reply = {"model": "k", "choices": [{"finish_reason": "stop", "message": {"content": GOOD}}],
+                  "usage": {"prompt_tokens": 10, "completion_tokens": 5}}

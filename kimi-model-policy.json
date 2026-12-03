@@ -1,19 +1,38 @@
 {
   "route": "api",
   "tiers": {
-    "hard": {"model": "kimi-code/k3", "reasoning_effort": "high"},
-    "routine": {"model": "kimi-code/kimi-for-coding", "reasoning_effort": "low"}
+    "hard": {
+      "model": "kimi-code/k3",
+      "reasoning_effort": "high"
+    },
+    "routine": {
+      "model": "kimi-code/kimi-for-coding",
+      "reasoning_effort": "low"
+    }
   },
   "api": {
     "style": "chat-completions",
+    "effort_param": "reasoning_effort",
     "base_url": "https://api.moonshot.ai/v1",
     "keychain_service": "reviewer-gateway-moonshot",
     "ledger": "moonshot",
     "spend_cap_usd": 10,
     "prices_checked": "2026-11-20, third-party trackers; sponsor to confirm",
+    "notes": "Reasoning counts toward max_output_tokens (Moonshot thinking-model guide, 2026-12-03). kimi-k3.1-pro takes reasoning_effort low/high/max (default max); kimi-k2.6 has no effort control (thinking on by default), so its tier sets none and gets a larger output limit.",
     "tiers": {
-      "hard": {"model": "kimi-k3.1-pro", "max_output_tokens": 32000, "usd_per_1m_input": 2.0, "usd_per_1m_output": 10.0},
-      "routine": {"model": "kimi-k2.6", "max_output_tokens": 32000, "usd_per_1m_input": 0.95, "usd_per_1m_output": 4.0}
+      "hard": {
+        "model": "kimi-k3.1-pro",
+        "reasoning_effort": "high",
+        "max_output_tokens": 64000,
+        "usd_per_1m_input": 2.0,
+        "usd_per_1m_output": 10.0
+      },
+      "routine": {
+        "model": "kimi-k2.6",
+        "max_output_tokens": 64000,
+        "usd_per_1m_input": 0.95,
+        "usd_per_1m_output": 4.0
+      }
     }
   }
 }

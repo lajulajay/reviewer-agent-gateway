@@ -6,7 +6,11 @@
 POLICY_JSON's "api" object names the endpoint style ("openai-responses" or
 "chat-completions"), https base URL, Keychain service holding the key, spend
 cap and ledger name, and per-tier model, effort, max output tokens and list
-prices (USD per 1M tokens). No tools are offered to the model.
+prices (USD per 1M tokens). No tools are offered to the model. A tier's
+reasoning_effort is sent as `reasoning.effort` (responses) or top-level
+`reasoning_effort` (chat-completions, only when the policy declares
+"effort_param": "reasoning_effort"); leave it out for a model that rejects
+it. Hidden reasoning counts toward max output tokens.
 
 Key handling: read from the macOS Keychain inside this process, validated
 without being echoed, sent only in the Authorization header of one request to
@@ -111,7 +115,7 @@ def load(policy_path, tier):
             "style": api["style"], "base_url": api["base_url"].rstrip("/"),
             "keychain_service": api["keychain_service"], "ledger": api["ledger"],
             "cap_micro": math.floor(_positive(api["spend_cap_usd"], "spend_cap_usd") * MICRO),
-            "model": t["model"], "effort": t.get("reasoning_effort"),
+            "model": t["model"], "effort": t.get("reasoning_effort"), "effort_param": api.get("effort_param"),
             "max_output_tokens": int(_positive(t["max_output_tokens"], "max_output_tokens")),
             "usd_in": _positive(t["usd_per_1m_input"], "usd_per_1m_input"),
             "usd_out": _positive(t["usd_per_1m_output"], "usd_per_1m_output"),
@@ -120,6 +124,11 @@ def load(policy_path, tier):
         raise Refusal(78, f"API review policy is incomplete for tier {tier!r}: {exc}")
     if cfg["style"] not in ("openai-responses", "chat-completions"):
         raise Refusal(78, f"unknown API style {cfg['style']!r}")
+    # Chat-completions effort was once ignored; sending it now needs the policy to say the provider accepts it,
+    # so an old policy's ignored effort cannot turn into an HTTP 400 after the request is sent.
+    if cfg["style"] == "chat-completions" and cfg["effort"] and cfg["effort_param"] != "reasoning_effort":
+        raise Refusal(78, f"tier {tier!r} sets reasoning_effort but the chat-completions policy does not declare "
+                          "\"effort_param\": \"reasoning_effort\"; remove the effort for models that reject it")
     url = urllib.parse.urlsplit(cfg["base_url"])
     if url.scheme != "https" or not url.hostname:
         raise Refusal(78, "API base_url must be an https URL with a host")
@@ -235,6 +244,10 @@ def build(cfg, text):
         return cfg["base_url"] + "/responses", body
     body = {"model": cfg["model"], "messages": [{"role": "user", "content": text}],
             "max_tokens": cfg["max_output_tokens"], "n": 1, "stream": True}
+    # Top-level `reasoning_effort` (Moonshot K3: low/high/max, default max), only with the policy's
+    # "effort_param" (checked in load). Omit the tier's effort for models that reject it (Moonshot K2.6).
+    if cfg["effort"]:
+        body["reasoning_effort"] = cfg["effort"]
     return cfg["base_url"] + "/chat/completions", body
 
 
@@ -329,6 +342,10 @@ def parse(cfg, data):
             or ch.get("finish_reason") in ("tool_calls", "function_call")
         if has_tool:
             problem = "tool call in reply"
+        elif ch.get("finish_reason") == "length" and problem is None:
+            # Reasoning tokens count toward max_tokens, so a long packet can end before the answer.
+            problem = ("finish_reason 'length': the output limit was reached (reasoning counts toward it); "
+                       "raise the tier's max_output_tokens or lower its reasoning_effort, or split the packet")
         elif ch.get("finish_reason") != "stop" and problem is None:
             problem = f"finish_reason {ch.get('finish_reason')!r}"
     text = ((choices[0].get("message") or {}).get("content") or "") if choices else ""

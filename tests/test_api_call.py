@@ -40,8 +40,11 @@ def policy(style="openai-responses", cap=18.0, **tier):
     t = {"model": "gpt-6.1-sol", "reasoning_effort": "high", "max_output_tokens": 1000,
          "usd_per_1m_input": 2.0, "usd_per_1m_output": 10.0}
     t.update(tier)
-    return {"api": {"style": style, "base_url": "https://api.example.test/v1", "keychain_service": "svc",
-                    "ledger": "test", "spend_cap_usd": cap, "tiers": {"hard": t}}}
+    p = {"api": {"style": style, "base_url": "https://api.example.test/v1", "keychain_service": "svc",
+                 "ledger": "test", "spend_cap_usd": cap, "tiers": {"hard": t}}}
+    if style == "chat-completions":
+        p["api"]["effort_param"] = "reasoning_effort"
+    return p
 
 
 GOOD = ("The packet is internally consistent and the proposed boundary is testable. " * 8 + "\n\nATTESTATION: all actionable findings and conditions are labeled.\n\nVERDICT: ACCEPT")
@@ -214,6 +217,52 @@ class ApiCallTest(unittest.TestCase):
                 mock.patch.object(api.time, "time", side_effect=[0, 0] + [100] * 50):
             self.assertEqual(self.call(policy("chat-completions"), Resp(sse(*chat_chunks()))), 70)
         self.assertIn("TimeoutError", self.err)
+
+    def test_chat_request_sends_reasoning_effort_only_when_the_tier_sets_one(self):
+        reply = {"model": "k", "choices": [{"finish_reason": "stop", "message": {"content": GOOD}}],
+                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+        self.assertEqual(self.call(policy("chat-completions"), reply), 0)
+        self.assertEqual(self.sent[0][2]["reasoning_effort"], "high")
+        self.assertNotIn("reasoning", self.sent[0][2])
+        self.sent.clear()
+        self.assertEqual(self.call(policy("chat-completions", reasoning_effort=None), reply), 0)
+        self.assertNotIn("reasoning_effort", self.sent[0][2])
+
+    def test_chat_effort_without_declared_param_is_refused_before_sending(self):
+        p = policy("chat-completions")
+        del p["api"]["effort_param"]
+        self.assertEqual(self.call(p, {}), 78)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.marker.exists())
+        self.assertIn("effort_param", self.err)
+
+    def test_chat_length_names_the_policy_fix_without_reply_text(self):
+        secret_text = "REPLY-CONTROLLED-7f3a"
+        self.assertEqual(self.call(policy("chat-completions"),
+                                   Resp(sse(*chat_chunks(text=secret_text, finish="length")))), 70)
+        self.assertIn("output limit was reached", self.err)
+        self.assertIn("max_output_tokens", self.err)
+        self.assertNotIn(secret_text, self.err)
+        meta = self.base / "meta.json"
+        self.assertFalse(meta.exists() and secret_text in meta.read_text())
+
+    def test_checked_in_kimi_policy_builds_the_intended_requests(self):
+        cfgs = {t: api.load(str(ROOT / "kimi-model-policy.json"), t) for t in ("hard", "routine")}
+        hard = api.build(cfgs["hard"], "prompt")[1]
+        routine = api.build(cfgs["routine"], "prompt")[1]
+        self.assertEqual((hard["model"], hard["reasoning_effort"], hard["max_tokens"]), ("kimi-k3.1-pro", "high", 64000))
+        self.assertEqual((routine["model"], routine["max_tokens"]), ("kimi-k2.6", 64000))
+        self.assertNotIn("reasoning_effort", routine)  # K2.6 rejects it; K3 would default to max without it
+
+    def test_bound_at_the_kimi_ceiling_reserves_and_refuses_at_the_cap(self):
+        reply = {"model": "k", "choices": [{"finish_reason": "stop", "message": {"content": GOOD}}],
+                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+        p = policy("chat-completions", max_output_tokens=64000, usd_per_1m_output=10.0)
+        self.assertEqual(self.call(p, reply), 0)
+        reserved = next(e for e in self.entries() if e["kind"] == "reserve")["micro_usd"]
+        self.assertGreaterEqual(reserved, 64000 * 10)  # $0.64 of output alone, in micro-dollars
+        self.assertEqual(self.call(policy("chat-completions", cap=0.5, max_output_tokens=64000,
+                                          usd_per_1m_output=10.0), reply), 79)
 
     def test_chat_request_asks_for_one_choice(self):
         reply = {"model": "k", "choices": [{"finish_reason": "stop", "message": {"content": GOOD}}],
