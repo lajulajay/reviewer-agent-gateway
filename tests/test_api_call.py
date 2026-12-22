@@ -271,6 +271,91 @@ class ApiCallTest(unittest.TestCase):
         self.assertTrue(self.sent[0][0].endswith("/chat/completions"))
         self.assertEqual(self.sent[0][2]["n"], 1)
 
+    # --- gemini-generate
+    def gemini_policy(self, **kw):
+        return policy("gemini-generate", **{"model": "gemini-4-hydrogen", **kw})
+
+    @staticmethod
+    def gemini_chunks(text=GOOD, finish="STOP", usage=None, parts=None):
+        half = len(text) // 2
+        usage = usage or {"promptTokenCount": 1000, "candidatesTokenCount": 200, "thoughtsTokenCount": 300,
+                          "totalTokenCount": 1500}
+        chunk = lambda ps, **c: {"modelVersion": "gemini-4-hydrogen", "candidates": [{"content": {"parts": ps}, **c}]}
+        return [chunk([{"text": "HIDDEN-THOUGHT", "thought": True}]), chunk([{"text": text[:half]}]),
+                {**chunk((parts or []) + [{"text": text[half:], "thoughtSignature": "x"}], finishReason=finish),
+                 "usageMetadata": usage}]
+
+    def test_gemini_request_shape_and_key_header(self):
+        self.assertEqual(self.call(self.gemini_policy(), Resp(sse(*self.gemini_chunks(), done=False))), 0)
+        url, headers, body = self.sent[0]
+        self.assertTrue(url.endswith("/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"))
+        self.assertNotIn(SECRET, url)
+        headers = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(headers["x-goog-api-key"], SECRET)
+        self.assertNotIn("authorization", headers)
+        self.assertNotIn("tools", body)
+        self.assertIs(body["store"], False)
+        self.assertEqual(body["generationConfig"], {"candidateCount": 1, "maxOutputTokens": 1000,
+                                                    "thinkingConfig": {"thinkingLevel": "HIGH"}})
+
+    def test_gemini_joins_text_drops_thoughts_and_bills_them(self):
+        self.assertEqual(self.call(self.gemini_policy(), Resp(sse(*self.gemini_chunks(), done=False))), 0)
+        self.assertEqual((self.base / "out.md").read_text(), GOOD)
+        self.assertEqual(self.committed(), math.ceil(1000 * 2.0 + 500 * 10.0))
+        self.assertEqual(json.loads((self.base / "meta.json").read_text())["served_model"], "gemini-4-hydrogen")
+
+    def test_gemini_usage_needs_a_consistent_total_or_keeps_the_bound(self):
+        usage = lambda **u: api.parse({"style": "gemini-generate"}, {"usageMetadata": {
+            {"p": "promptTokenCount", "c": "candidatesTokenCount", "h": "thoughtsTokenCount",
+             "x": "toolUsePromptTokenCount", "t": "totalTokenCount"}[k]: v for k, v in u.items()}})[2:4]
+        self.assertEqual(usage(p=10, c=5, h=7, t=22), (10, 12))
+        self.assertEqual(usage(p=10, c=5, t=15), (10, 5))
+        self.assertEqual(usage(p=10, c=5, t=40), (10, 30))  # unreported output is still charged
+        self.assertEqual(usage(p=10, x=4, h=7, t=21), (14, 7))
+        for bad in (dict(p=10, c=5), dict(p=10, c=5, h=7, t=15), dict(p=10, c=5, t="15"), dict(p=10, t=10),
+                    dict(c=5, t=5), dict(p=10, c=-1, h=7, t=16), dict(p=10, c=True, t=11), {}):
+            self.assertEqual(usage(**bad), (None, None), bad)
+        self.assertEqual(self.call(self.gemini_policy(), Resp(sse(
+            *self.gemini_chunks(usage={"promptTokenCount": 1000, "candidatesTokenCount": 200}), done=False))), 0)
+        self.assertEqual(self.committed(), self.bound())
+
+    def test_gemini_bad_replies_are_rejected_and_keep_the_bound(self):
+        good = self.gemini_chunks()
+        two = [*good, {"candidates": [{"index": 1, "content": {"parts": [{"text": "x"}]}, "finishReason": "STOP"}]}]
+        cases = [
+            (self.gemini_chunks(finish="MAX_TOKENS"), "output limit was reached"),
+            (self.gemini_chunks(finish="SAFETY"), "finishReason SAFETY"),
+            (self.gemini_chunks(finish="leak me!"), "missing or unrecognized"),
+            (good[:-1], "missing or unrecognized"),  # stream cut before the final chunk
+            (self.gemini_chunks(parts=[{"functionCall": {"name": "f"}}]), "tool call or non-text part"),
+            (self.gemini_chunks(parts=[{"executableCode": {}}]), "tool call or non-text part"),
+            (two, "2 candidates"),
+            ([{"promptFeedback": {"blockReason": "SAFETY"}}], "prompt blocked: SAFETY"),
+            ([*good, {"error": {"message": "leak me!"}}], "error in reply"),
+        ]
+        for events, expected in cases:
+            before = self.committed()
+            self.assertEqual(self.call(self.gemini_policy(), Resp(sse(*events, done=False))), 70, expected)
+            self.assertIn(expected, self.err)
+            self.assertNotIn("leak me", self.err)
+            self.assertEqual(self.committed() - before, self.bound())
+
+    def test_gemini_bad_model_or_effort_is_refused_before_sending(self):
+        for bad in ({"model": "gemini-4-hydrogen/../x"}, {"model": "gemini-4?key=1"}, {"reasoning_effort": None},
+                    {"reasoning_effort": "minimal"}):
+            self.assertEqual(self.call(self.gemini_policy(**bad), {}), 78)
+        self.assertEqual(self.sent, [])
+
+    def test_checked_in_gemini_policy_builds_the_intended_requests(self):
+        for tier, level, limit in (("hard", "HIGH", 65536), ("routine", "MEDIUM", 32768)):
+            cfg = api.load(str(ROOT / "gemini-model-policy.json"), tier)
+            url, body = api.build(cfg, "prompt")
+            self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen"
+                                  ":streamGenerateContent?alt=sse")
+            self.assertEqual(body["generationConfig"]["thinkingConfig"], {"thinkingLevel": level})
+            self.assertEqual(body["generationConfig"]["maxOutputTokens"], limit)
+            self.assertEqual((cfg["cap_micro"], cfg["usd_in"], cfg["usd_out"]), (10_000_000, 1.5, 7.5))
+
     # --- F1 redirects / host
     def test_redirect_handler_refuses(self):
         handler = api._NoRedirect()

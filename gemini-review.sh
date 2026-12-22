@@ -25,7 +25,7 @@ python3 "${0:A:h}/review-ticket.py" check gemini "$requested_model" "$output" "$
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/reviewers-gemini.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT INT TERM
 response="$tmp/stream.jsonl"; stderr="$tmp/stderr"; hook_log="$tmp/hook.log"; diagnostic="$outdir/${base%.json}.diagnostic.json"; start=$SECONDS
 : > "$response"; : > "$stderr"; : > "$hook_log"
-fail() { local code="$1" reason="$2"; if [[ ! -s "$diagnostic" ]]; then jq -n --arg owner "$owner" --arg requested "$requested_model" --arg selected "${selected_model:-}" --arg reason "$reason" --arg code "$code" --arg elapsed "$((SECONDS-start))" --rawfile stdout "$response" --rawfile stderr "$stderr" '{provider:"gemini",cli:"agy",owner:$owner,requested_model:$requested,preflight_selected_model:$selected,reason:$reason,exit_code:($code|tonumber),elapsed_seconds:($elapsed|tonumber),stdout:$stdout,stderr:$stderr}' > "$tmp/diagnostic.json" && chmod 444 "$tmp/diagnostic.json" && mv -f "$tmp/diagnostic.json" "$diagnostic"; fi; print -u2 "$reason; diagnostics captured at $diagnostic"; exit "$code"; }
+fail() { local code="$1" reason="$2"; if [[ ! -s "$diagnostic" ]]; then jq -n --arg owner "$owner" --arg requested "$requested_model" --arg selected "${selected_model:-}" --arg reason "$reason" --arg code "$code" --arg elapsed "$((SECONDS-start))" --rawfile stdout "$response" --rawfile stderr "$stderr" --arg route "${route:-}" '{provider:"gemini",route:$route,cli:(if $route == "api" then null else "agy" end),owner:$owner,requested_model:$requested,preflight_selected_model:$selected,reason:$reason,exit_code:($code|tonumber),elapsed_seconds:($elapsed|tonumber),stdout:$stdout,stderr:$stderr}' > "$tmp/diagnostic.json" && chmod 444 "$tmp/diagnostic.json" && mv -f "$tmp/diagnostic.json" "$diagnostic"; fi; print -u2 "$reason; diagnostics captured at $diagnostic"; exit "$code"; }
 safe() { local f="$1" label="$2"; [[ -f "$f" && ! -L "$f" ]] || fail 66 "$label is not a regular file"; f="$(cd "$(dirname "$f")" && pwd -P)/$(basename "$f")"; if [[ -n "$packet_root" ]]; then local pr="$(cd "$packet_root" 2>/dev/null && pwd -P)"; case "$f" in "$root"/*|"$pr"/*) ;; *) fail 77 "$label is outside allowed roots";; esac; else case "$f" in "$root"/*) ;; *) fail 77 "$label must be inside repo or use --packet-root";; esac; fi; case "$f" in */.env|*/.env.*|*/.reviewers.env|*/data/*|*/exports/*|*/artifacts/private/*|*.pem|*.key) fail 77 "refusing private $label";; esac; REPLY="$f"; }
 # Provenance (workspace framework v6 §7): record the gateway commit this wrapper
 # ran from; refuse to run with uncommitted wrapper changes or a Git error. A
@@ -37,6 +37,26 @@ if git -C "$(dirname "$0")" rev-parse --git-dir >/dev/null 2>&1; then
   wrapper_dirty="$(git -C "$(dirname "$0")" status --porcelain -- '*.sh' '*.py' '*.json' output-contract.txt ':(exclude).collab' 2>/dev/null)" || fail 78 "cannot read gateway status"
   [[ -z "$wrapper_dirty" ]] || fail 78 "gateway wrapper files have uncommitted changes"
 fi
+# Route (model policy "route"): "api" calls the Gemini API with a Keychain key and a
+# spend cap (api-route.sh, api-call.py); "subscription" (default) uses the Antigravity
+# plan quota. GEMINI_REVIEW_ROUTE=subscription picks Antigravity for one call. The paid
+# route, its endpoint and its cap come only from the committed policy, so a
+# GEMINI_REVIEW_MODEL_POLICY file may not select it.
+provider=gemini; policy="${GEMINI_REVIEW_MODEL_POLICY:-$(dirname "$0")/gemini-model-policy.json}"
+route="$(jq -r '.route // "subscription"' "$policy" 2>/dev/null)" || fail 78 "cannot read gemini-model-policy.json"
+case "${GEMINI_REVIEW_ROUTE:-}" in
+  "") ;;
+  subscription) route=subscription ;;
+  *) fail 78 "GEMINI_REVIEW_ROUTE may only be 'subscription'; the api route is set in gemini-model-policy.json" ;;
+esac
+if [[ "$route" == api ]]; then
+  [[ -z "${GEMINI_REVIEW_MODEL_POLICY:-}" ]] || fail 78 "GEMINI_REVIEW_MODEL_POLICY may not select the api route; it is set in the committed gemini-model-policy.json"
+  gemini_requested="$requested_model"
+  case "$requested_model" in pro) requested_model=hard ;; flash) requested_model=routine ;; esac
+  gateway_dir="${0:A:h}"; combined="$tmp/prompt.txt"; last="$tmp/last.md"
+  source "$gateway_dir/api-route.sh"; api_route Gemini "$@"
+fi
+[[ "$route" == subscription ]] || fail 78 "unknown review route: $route"
 command -v agy >/dev/null || fail 69 "agy (Antigravity CLI) not found"; command -v jq >/dev/null || fail 69 "jq is required"; safe "$prompt" prompt; prompt="$REPLY"
 # Reviews run on the signed-in Google account's plan quota. An API key would
 # switch agy to billed Gemini API calls, so its presence is refused.
@@ -123,5 +143,5 @@ jq -r '.response' <<< "$result" | python3 "$(dirname "$0")/reviewer-validate.py"
 checks="$(jq -r '.response' <<< "$result" | python3 "$(dirname "$0")/reviewer-claims.py" | jq -Rsc 'split("\n") | map(select(length > 0))')"
 denied="$(jq -sc '[.[] | .toolCall.name? // empty]' "$hook_log" 2>/dev/null)" || denied='["<unparseable hook log>"]'
 jq --arg owner "$owner" --arg task "$task" --argjson authors "$(print -rl -- "${authors[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" --argjson author_models "$(print -rl -- "${author_models[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" --arg wrev "$wrapper_rev" --arg requested "$requested_model" --arg selected "$selected_model" --arg resolved "$resolved" --arg version "$agy_version" --argjson quota "$quota" --argjson denied "$denied" --argjson checks "$checks" --arg override "${REVIEW_BUDGET_OVERRIDE:-}" --arg truncation "$truncation" \
-  '. + {reviewer_metadata:({owner:$owner,authors:$authors,author_models:$author_models,task:$task,wrapper_revision:$wrev,cli:"agy",cli_version:$version,requested_model:$requested,preflight_selected_model:$selected,resolved_models:($resolved|split(",")),conversation_id:.conversation_id,quota_remaining_before:$quota,denied_tool_calls:$denied,mechanical_checks:$checks} + (if $override == "" then {} else {budget_override:$override} end) + (if $truncation == "" then {} else {truncation_warning:$truncation} end))}' <<< "$result" > "$tmp/final.json" || fail 70 "Gemini response was not valid JSON"
+  '. + {reviewer_metadata:({owner:$owner,authors:$authors,author_models:$author_models,task:$task,wrapper_revision:$wrev,route:"subscription",cli:"agy",cli_version:$version,requested_model:$requested,preflight_selected_model:$selected,resolved_models:($resolved|split(",")),conversation_id:.conversation_id,quota_remaining_before:$quota,denied_tool_calls:$denied,mechanical_checks:$checks} + (if $override == "" then {} else {budget_override:$override} end) + (if $truncation == "" then {} else {truncation_warning:$truncation} end))}' <<< "$result" > "$tmp/final.json" || fail 70 "Gemini response was not valid JSON"
 chmod 444 "$tmp/final.json"; mv "$tmp/final.json" "$output"; shasum -a 256 "$output" > "$output.sha256"; chmod 444 "$output" "$output.sha256"; [[ -s "$output" && -s "$output.sha256" ]] || fail 70 "Gemini artifact or checksum was not created"; print "captured $output"

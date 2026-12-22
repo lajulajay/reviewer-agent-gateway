@@ -3,18 +3,19 @@
 
   api-call.py POLICY_JSON TIER PROMPT_FILE OUT_TEXT OUT_META SENT_MARKER
 
-POLICY_JSON's "api" object names the endpoint style ("openai-responses" or
-"chat-completions"), https base URL, Keychain service holding the key, spend
+POLICY_JSON's "api" object names the endpoint style ("openai-responses",
+"chat-completions" or "gemini-generate"), https base URL, Keychain service holding the key, spend
 cap and ledger name, and per-tier model, effort, max output tokens and list
 prices (USD per 1M tokens). No tools are offered to the model. A tier's
 reasoning_effort is sent as `reasoning.effort` (responses) or top-level
 `reasoning_effort` (chat-completions, only when the policy declares
 "effort_param": "reasoning_effort"); leave it out for a model that rejects
-it. Hidden reasoning counts toward max output tokens.
+it. The gemini-generate style sends it as `thinkingConfig.thinkingLevel`.
+Hidden reasoning counts toward max output tokens.
 
 Key handling: read from the macOS Keychain inside this process, validated
-without being echoed, sent only in the Authorization header of one request to
-the configured host. Redirects are refused, and every message this script
+without being echoed, sent only in the Authorization header (x-goog-api-key
+for gemini-generate) of one request to the configured host. Redirects are refused, and every message this script
 emits is redacted.
 
 Spend cap: under an exclusive lock on the ledger, the full bound for this call
@@ -55,6 +56,7 @@ MICRO = 1_000_000  # ledger amounts are integer micro-dollars, rounded up
 FRAMING_TOKENS = 1024  # request/message framing allowance on top of the body
 UNBILLED_HTTP = (400, 401, 403, 404, 422)
 _SECRET = []
+GEMINI_LEVELS = ("low", "medium", "high", "xhigh")  # thinking levels Gemini Hydrogen accepts
 
 
 class Refusal(Exception):
@@ -122,8 +124,13 @@ def load(policy_path, tier):
         }
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise Refusal(78, f"API review policy is incomplete for tier {tier!r}: {exc}")
-    if cfg["style"] not in ("openai-responses", "chat-completions"):
+    if cfg["style"] not in ("openai-responses", "chat-completions", "gemini-generate"):
         raise Refusal(78, f"unknown API style {cfg['style']!r}")
+    if cfg["style"] == "gemini-generate":
+        if not isinstance(cfg["model"], str) or not re.fullmatch(r"gemini-[a-z0-9.-]+", cfg["model"]):
+            raise Refusal(78, f"tier {tier!r} needs a plain Gemini model ID")  # it becomes part of the URL
+        if cfg["effort"] not in GEMINI_LEVELS:
+            raise Refusal(78, f"tier {tier!r} needs a reasoning_effort of {', '.join(GEMINI_LEVELS)}")
     # Chat-completions effort was once ignored; sending it now needs the policy to say the provider accepts it,
     # so an old policy's ignored effort cannot turn into an HTTP 400 after the request is sent.
     if cfg["style"] == "chat-completions" and cfg["effort"] and cfg["effort_param"] != "reasoning_effort":
@@ -242,6 +249,12 @@ def build(cfg, text):
         if cfg["effort"]:
             body["reasoning"] = {"effort": cfg["effort"]}
         return cfg["base_url"] + "/responses", body
+    if cfg["style"] == "gemini-generate":
+        # `store: false` opts the request out of project-level request logging.
+        return f"{cfg['base_url']}/models/{cfg['model']}:streamGenerateContent?alt=sse", {
+            "contents": [{"role": "user", "parts": [{"text": text}]}], "store": False,
+            "generationConfig": {"candidateCount": 1, "maxOutputTokens": cfg["max_output_tokens"],
+                                 "thinkingConfig": {"thinkingLevel": cfg["effort"].upper()}}}
     body = {"model": cfg["model"], "messages": [{"role": "user", "content": text}],
             "max_tokens": cfg["max_output_tokens"], "n": 1, "stream": True}
     # Top-level `reasoning_effort` (Moonshot K3: low/high/max, default max), only with the policy's
@@ -249,6 +262,12 @@ def build(cfg, text):
     if cfg["effort"]:
         body["reasoning_effort"] = cfg["effort"]
     return cfg["base_url"] + "/chat/completions", body
+
+
+def auth_header(cfg, secret):
+    if cfg["style"] == "gemini-generate":
+        return {"x-goog-api-key": secret}  # never the documented ?key= form: URLs reach logs and the meta file
+    return {"Authorization": f"Bearer {secret}"}
 
 
 MAX_REPLY_BYTES = 32 * 1024 * 1024
@@ -295,6 +314,8 @@ def read_reply(cfg, resp, deadline):
                 final = ev["response"]
         # No terminal event: parse() reports the missing status as a problem.
         return final if final is not None else {"status": "stream ended without a final response"}
+    if cfg["style"] == "gemini-generate":
+        return merge_gemini(_events(first, resp, deadline))
     choices, usage, model = {}, None, None
     for ev in _events(first, resp, deadline):
         model = ev.get("model") or model
@@ -321,8 +342,67 @@ def read_reply(cfg, resp, deadline):
     return data
 
 
+def merge_gemini(events):
+    """Join streamed GenerateContentResponse chunks into one response object.
+    Parts are concatenated in order; the last usage, model and finish reason win."""
+    out, candidates = {}, {}
+    for ev in events:
+        for field in ("usageMetadata", "modelVersion", "promptFeedback", "error"):
+            if ev.get(field):
+                out[field] = ev[field]
+        for c in ev.get("candidates") or []:
+            m = candidates.setdefault(c.get("index", 0), {"content": {"parts": []}})
+            m["content"]["parts"] += (c.get("content") or {}).get("parts") or []
+            if c.get("finishReason"):
+                m["finishReason"] = c["finishReason"]
+    out["candidates"] = [candidates[k] for k in sorted(candidates)]
+    return out
+
+
+def _enum(value):
+    """A server enum name for a message, never other server text."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Z_]{1,40}", value) else "missing or unrecognized"
+
+
+def parse_gemini(data):
+    u = data.get("usageMetadata") or {}
+    # Usage is trusted only when Google's total is present and covers every part
+    # it reports; otherwise the charge is unknown and the caller keeps the bound.
+    # Zero counts are omitted from the JSON. Thoughts are billed as output and
+    # reported apart from the answer, so output is everything beyond the prompt.
+    prompt, total = u.get("promptTokenCount"), u.get("totalTokenCount")
+    tool, answer, thoughts = (u.get(n, 0) for n in ("toolUsePromptTokenCount", "candidatesTokenCount", "thoughtsTokenCount"))
+    tin = tout = None
+    if all(type(v) is int and v >= 0 for v in (prompt, total, tool, answer, thoughts)) and prompt > 0 \
+            and answer + thoughts > 0 and total >= prompt + tool + answer + thoughts:
+        tin = prompt + tool
+        tout = total - tin
+    candidates = data.get("candidates") or []
+    text, problem = "", None
+    if data.get("error"):
+        problem = "error in reply"
+    elif (data.get("promptFeedback") or {}).get("blockReason"):
+        problem = f"prompt blocked: {_enum(data['promptFeedback']['blockReason'])}"
+    elif len(candidates) != 1:
+        problem = f"{len(candidates)} candidates returned; exactly one is required"
+    else:
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        reason = candidates[0].get("finishReason")
+        if any(set(p) - {"text", "thought", "thoughtSignature"} for p in parts):
+            problem = "tool call or non-text part in reply"
+        elif reason == "MAX_TOKENS":
+            problem = ("finishReason MAX_TOKENS: the output limit was reached (reasoning counts toward it); "
+                       "raise the tier's max_output_tokens or lower its reasoning_effort, or split the packet")
+        elif reason != "STOP":
+            problem = f"finishReason {_enum(reason)}"
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    return text, problem, tin, tout, data.get("modelVersion")
+
+
 def parse(cfg, data):
     """Return (text, problem, tokens_in, tokens_out, served_model); problem is None on success."""
+    if cfg["style"] == "gemini-generate":
+        return parse_gemini(data)
     u = data.get("usage") or {}
     if cfg["style"] == "openai-responses":
         items = data.get("output") or []
@@ -370,7 +450,7 @@ def run(argv):
     bound = micro(len(payload) + FRAMING_TOKENS, cfg["max_output_tokens"], cfg)
     secret = key(cfg)
     req = urllib.request.Request(url, data=payload, method="POST", headers={
-        "Content-Type": "application/json", "Authorization": f"Bearer {secret}"})
+        "Content-Type": "application/json", **auth_header(cfg, secret)})
     call_id, already = reserve(cfg, tier, bound)
     Path(marker).touch()
     start = time.time()

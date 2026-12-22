@@ -35,7 +35,7 @@ Path(out_text).write_text(body)
 Path(out_meta).write_text(json.dumps({"served_model": "mock-served", "input_tokens": 10, "output_tokens": 5,
                                       "cost_usd": 0.0001, "ledger_committed_usd": 0.0001, "spend_cap_usd": 18.0}))
 PYEOF
-for p in codex kimi; do jq '.route = "subscription"' "$root/$p-model-policy.json" > "$root/$p.tmp" && mv "$root/$p.tmp" "$root/$p-model-policy.json"; done
+for p in codex gemini kimi; do jq '.route = "subscription"' "$root/$p-model-policy.json" > "$root/$p.tmp" && mv "$root/$p.tmp" "$root/$p-model-policy.json"; done
 git -C "$root" init -q && git -C "$root" add -A && git -C "$root" -c user.email=t@t -c user.name=t commit -q -m snapshot
 mkdir -p "$test_root/.collab" "$test_root/packet" "$test_root/shared" "$test_root/bin"
 print 'Review prompt.' > "$test_root/prompt.md"
@@ -716,6 +716,40 @@ api_run ok codex ../../outside.md 65
 api_run ok kimi kimi-api-self.md 0
 set +e; env API_MOCK_MODE=ok "KIMI_REVIEW_MODEL_POLICY=$test_root/kimi-api-policy.json" "$root/kimi-review.sh" --packet-root "$test_root" --owner claude --author-model kimi-k3 routine "$test_root/prompt.md" "$api_repo/.collab/kimi-api-vendor.md" "$test_root/packet/source.md" >/dev/null 2>&1; code=$?; set -e
 [[ $code -eq 64 && ! -e "$api_repo/.collab/kimi-api-vendor.diagnostic.json" ]] || { print -u2 "API route skipped the vendor rule ($code)"; exit 1; }
+# Gemini on the API route: same JSON artifact as the Antigravity route, no agy call,
+# legacy tier names accepted, and one-call fallback to Antigravity only.
+jq '.route = "api" | .api = {style:"gemini-generate", base_url:"https://x.test/v1", keychain_service:"svc", ledger:"t", spend_cap_usd:1, tiers:{hard:{model:"gemini-m", reasoning_effort:"high"}, routine:{model:"gemini-m", reasoning_effort:"medium"}}}' "$root/gemini-model-policy.json" > "$test_root/gemini-api-policy.json"
+# The paid route comes only from a committed policy, so it runs from its own snapshot.
+gem_root="$test_root/gateway-gemini-api"; git clone -q "$root" "$gem_root"
+cp "$test_root/gemini-api-policy.json" "$gem_root/gemini-model-policy.json"
+git -C "$gem_root" -c user.email=t@t -c user.name=t commit -qam api
+gem_repo="$test_root/gemapi"; mkdir -p "$gem_repo/.collab"
+gem_run() { # expected-exit tier output [VAR=value...]
+  local want="$1" tier="$2" out="$3"; shift 3
+  set +e; env PATH="$test_root/bin:$PATH" AGY_TEST_MODE=success AGY_MOCK_MARKER="$test_root/gem-agy" "$@" "${GEM_ROOT:-$gem_root}/gemini-review.sh" --packet-root "$test_root" --owner claude --author-model claude-opus-5.5 --task T1 "$tier" "$test_root/prompt.md" "$gem_repo/.collab/$out" "$test_root/packet/source.md" >/dev/null 2>"$test_root/gem.err"; local code=$?; set -e
+  [[ $code -eq $want ]] || { print -u2 "Gemini API $out: expected $want, got $code: $(<"$test_root/gem.err")"; exit 1; }
+}
+rm -f "$test_root/gem-agy"
+gem_run 0 pro gemini-api-hard.json
+jq -e '(.response | endswith("VERDICT: ACCEPT")) and .usage.output_tokens == 5 and (.reviewer_metadata | .route == "api" and .owner == "claude" and .author_models == ["claude-opus-5.5"] and .task == "T1" and .requested_model == "pro" and .preflight_selected_model == "gemini-m" and .reasoning_effort == "high" and .resolved_models == ["mock-served"] and (.api_cost | startswith("$")) and (.wrapper_revision | test("^[0-9a-f]{40}")))' "$gem_repo/.collab/gemini-api-hard.json" >/dev/null
+(cd "$gem_repo/.collab" && shasum -a 256 -c gemini-api-hard.json.sha256 >/dev/null)
+gem_run 0 routine gemini-api-routine.json
+jq -e '.reviewer_metadata.reasoning_effort == "medium"' "$gem_repo/.collab/gemini-api-routine.json" >/dev/null
+gem_run 78 gemini-4-hydrogen-high gemini-api-explicit.json
+gem_run 65 hard gemini-api-big.json GEMINI_HARD_MAX_PROMPT_BYTES=10
+gem_run 79 routine gemini-api-cap.json API_MOCK_MODE=cap
+gem_run 70 routine gemini-api-sent.json API_MOCK_MODE=sent-fail
+jq -e '.route == "api" and .cli == null and .exit_code == 70 and .preflight_selected_model == "gemini-m"' "$gem_repo/.collab/gemini-api-sent.diagnostic.json" >/dev/null
+[[ ! -e "$test_root/gem-agy" ]] || { print -u2 "the Gemini API route called agy"; exit 1; }
+gem_run 78 routine gemini-api-badroute.json GEMINI_REVIEW_ROUTE=api
+# An external policy file cannot turn on the paid route or replace its settings.
+GEM_ROOT="$root" gem_run 78 routine gemini-api-extpolicy.json "GEMINI_REVIEW_MODEL_POLICY=$test_root/gemini-api-policy.json"
+gem_run 78 routine gemini-api-extpolicy2.json "GEMINI_REVIEW_MODEL_POLICY=$test_root/gemini-api-policy.json"
+jq -e '.reason | startswith("GEMINI_REVIEW_MODEL_POLICY may not select")' "$gem_repo/.collab/gemini-api-extpolicy.diagnostic.json" >/dev/null
+[[ ! -e "$test_root/gem-agy" ]]
+gem_run 0 routine gemini-api-fallback.json GEMINI_REVIEW_ROUTE=subscription
+jq -e '.reviewer_metadata.route == "subscription" and .reviewer_metadata.cli == "agy"' "$gem_repo/.collab/gemini-api-fallback.json" >/dev/null
+[[ -s "$test_root/gem-agy" ]] || { print -u2 "the Antigravity fallback did not call agy"; exit 1; }
 # Copilot: the reviewer vendor is the selected model's vendor; any tool event,
 # enabled MCP server or other resolved model fails the review.
 cat > "$test_root/bin/copilot" <<'EOF'

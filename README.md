@@ -5,12 +5,12 @@ prediction-market repositories and other projects. Consumer repositories keep
 small tracked entrypoints that delegate here. Roles, escalation, and review
 records are defined in [PROTOCOL.md](PROTOCOL.md).
 
-Codex and Kimi each have two routes, chosen by `route` in their model policy:
+Codex, Gemini and Kimi each have two routes, chosen by `route` in their model policy:
 `subscription` runs the provider's CLI (Kimi through the Kimi Code CLI's
 managed OAuth provider, refusing API credentials and model/endpoint
-overrides), and `api` sends the packet directly to the provider's API with a
-Keychain key under a spend cap (see "API route for Codex and Kimi" below).
-As of 2026-11-20 both providers use `api`. Sending a packet through these
+overrides; Gemini through the Antigravity CLI), and `api` sends the packet directly to the provider's API with a
+Keychain key under a spend cap (see "API route for Codex, Gemini and Kimi"
+below). Codex and Kimi use `api` since 2026-11-20, Gemini since 2026-12-22. Sending a packet through these
 wrappers to a registered reviewer vendor needs no per-task approval of the
 destination; budget, packet-safety and override rules are unchanged (see
 "Where packets may go" in [PROTOCOL.md](PROTOCOL.md)).
@@ -263,18 +263,21 @@ Copilot may run the escalation rounds with a model whose vendor has not yet
 reviewed the topic (choose it with `--vendor`). Otherwise Copilot is refused
 after the cap like every non-escalation reviewer.
 
-## API route for Codex and Kimi
+## API route for Codex, Gemini and Kimi
 
-`codex-model-policy.json` and `kimi-model-policy.json` carry a `route`:
+`codex-model-policy.json`, `gemini-model-policy.json` and
+`kimi-model-policy.json` carry a `route`:
 `subscription` (the CLI paths described above) or `api`. On the API route the
 wrapper keeps every shared check (identity and vendor rule, output naming,
 review budget, packet safety, output contract, checksums, gateway provenance)
 and replaces only the model call with `api-call.py`:
 
 - **One tool-free request** to the policy's https host: OpenAI `/responses`
-  (`tools: []`, `store: false`) or Moonshot `/chat/completions` (`n: 1`).
+  (`tools: []`, `store: false`), Moonshot `/chat/completions` (`n: 1`) or
+  Google `:streamGenerateContent` (`candidateCount: 1`, `store: false`).
   The review is accepted only from a complete reply (`status: completed`, or
-  exactly one choice with `finish_reason: stop`) with no tool item, tool
+  exactly one choice with `finish_reason: stop`, or one candidate with
+  `finishReason: STOP`) with no tool item, tool
   call, or function call; anything else fails with exit 70.
 - **Streaming.** The request asks for a streamed reply (`stream: true`) so
   long reasoning is not cut off by provider limits on silent connections
@@ -286,7 +289,8 @@ and replaces only the model call with `api-call.py`:
   (default 1800); up to 300 s of silence between lines is tolerated.
 - **Key handling.** The key is read from the Keychain item named by
   `keychain_service` inside the process, checked for printable ASCII without
-  being echoed, and sent only in the Authorization header. Redirects are
+  being echoed, and sent only in the Authorization header
+  (`x-goog-api-key` for Google, never a URL parameter). Redirects are
   refused and a reply from another host is rejected. Every message the script
   prints is redacted, and unexpected exceptions print no traceback.
 - **Spend cap.** Under an exclusive lock on the ledger, the call reserves its
@@ -312,6 +316,18 @@ and replaces only the model call with `api-call.py`:
   `finish_reason 'length'` before the answer (5 of 12 Kimi calls through
   2026-12-02); Kimi tiers allow 64,000 output tokens and the hard tier sends
   `high`.
+- **Gemini.** `hard`/`pro` and `routine`/`flash` run `gemini-4-hydrogen` at
+  high and medium thinking; full `agy` model IDs work only on the Antigravity
+  route. Thinking tokens are billed as output and reported apart from the
+  answer, so both are charged; if Google's total is missing or does not cover
+  the parts, the full reservation is kept. The artifact is the same JSON shape as the
+  Antigravity route, with `reviewer_metadata.route`, `reasoning_effort` and
+  `api_cost`. `GEMINI_HARD_MAX_PROMPT_BYTES` applies on both routes. Set
+  `GEMINI_REVIEW_ROUTE=subscription` to run one review on the Antigravity
+  quota instead. The paid route is selected only by the committed policy: a
+  `GEMINI_REVIEW_MODEL_POLICY` file that says `api` is refused. The key
+  must belong to a Cloud project with active billing: on the free tier Google
+  may use prompts to improve its products and people may read them.
 - **Exit codes.** `api-call.py` creates a marker immediately before sending.
   Without the marker, the wrapper exits 64, 78 or 79 (nothing was sent; the
   dispatcher may fail over). With it, any failure is 70 (the request may have
@@ -320,7 +336,8 @@ and replaces only the model call with `api-call.py`:
 - The artifact records `Route: api`, the served model, token usage and cost.
 
 Store or replace a key with `python3 keychain-store.py <service>`
-(`reviewer-gateway-openai`, `reviewer-gateway-moonshot`). It prompts with
+(`reviewer-gateway-openai`, `reviewer-gateway-gemini`,
+`reviewer-gateway-moonshot`). It prompts with
 echo off and writes through the Security framework, so the key never appears
 in argv, the environment or shell history. (`security add-generic-password
 -w` truncates typed input at 128 characters, and passing the key as its
@@ -465,10 +482,11 @@ and `reviewers/docs-check.sh` shims beside the reviewer shims.
 
 ## Gemini reviews through Antigravity CLI
 
-The Gemini wrapper runs reviews through the Antigravity CLI (`agy`) on the
+This is Gemini's `subscription` route, used when the policy selects it or for
+one call with `GEMINI_REVIEW_ROUTE=subscription`. It runs reviews through the Antigravity CLI (`agy`) on the
 signed-in Google account's plan quota. Gemini CLI personal-account OAuth was
 retired on 2026-10-02 and the API-key path that replaced it was billed per
-call, so the wrapper now refuses to start if `GEMINI_API_KEY` or
+call, so this route refuses to start if `GEMINI_API_KEY` or
 `GOOGLE_API_KEY` is set (either would move `agy` onto billed API calls). Sign
 in once by running `agy` interactively; the wrapper fails closed when signed
 out.
@@ -551,7 +569,7 @@ refuse to run with it uncommitted.
 Artifacts record what each call used: the Claude header has `Effort:` and
 `Usage:` (tokens, `total_cost_usd` as Claude Code reports it, duration, and
 turns), the Codex header has `Usage:` from `turn.completed`, Gemini artifacts
-keep `agy`'s `usage` field, and Kimi explicitly marks usage and serving model
+keep `agy`'s `usage` field (or the API's token counts), and Kimi explicitly marks usage and serving model
 as unreported. `reviewer-claims.py` adds a `Mechanical check:` header line
 (Gemini: `reviewer_metadata.mechanical_checks`) when a review says a quoted hex
 value has a length it does not have, or cites a `file://` path (reviewers have

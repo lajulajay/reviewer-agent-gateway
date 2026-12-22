@@ -1,4 +1,5 @@
 {
+  "route": "api",
   "hard_model": "gemini-4-hydrogen-high",
   "routine_two_releases_down_scope": "all_models",
   "routine_fallback_model": "gemini-4-hydrogen-medium",
@@ -8,5 +9,30 @@
     {"id": "gemini-3.7-flash-high", "released_on": "2026-08-13", "included_no_credits": false},
     {"id": "gemini-3.6-flash-high", "released_on": "2026-07-21", "included_no_credits": false}
   ],
-  "explicit_only_models": []
+  "explicit_only_models": [],
+  "api": {
+    "style": "gemini-generate",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "keychain_service": "reviewer-gateway-gemini",
+    "ledger": "gemini",
+    "spend_cap_usd": 10,
+    "prices_checked": "2026-12-22, Google pricing page (aistudio.google.com/docs/pricing), paid tier standard: $1.50/$7.50, output includes thinking tokens",
+    "notes": "Use a key from a Cloud project with active billing: on the free tier Google may use prompts to improve its products and humans may read them. Google caps one reply at 65,536 output tokens.",
+    "tiers": {
+      "hard": {
+        "model": "gemini-4-hydrogen",
+        "reasoning_effort": "high",
+        "max_output_tokens": 65536,
+        "usd_per_1m_input": 1.5,
+        "usd_per_1m_output": 7.5
+      },
+      "routine": {
+        "model": "gemini-4-hydrogen",
+        "reasoning_effort": "medium",
+        "max_output_tokens": 32768,
+        "usd_per_1m_input": 1.5,
+        "usd_per_1m_output": 7.5
+      }
+    }
+  }
 }

@@ -33,7 +33,7 @@ registry of agents and the model vendors each one runs.
   in the artifact.
 - **Reviewer roster.** `reviewer-roster.json` lists the reviewers currently
   usable; automatic selection never chooses an inactive one. Gemini is
-  deliberately absent because it is fallback-only. Codex and Kimi may run on
+  deliberately absent because it is fallback-only. Codex, Gemini and Kimi may run on
   a paid API instead of a subscription (`"route": "api"` in their model
   policy): keys live in the macOS Keychain, and each call reserves its bound
   cost and is refused before sending if spend plus open reservations could
@@ -57,7 +57,7 @@ registry of agents and the model vendors each one runs.
   first go to evidence or a frozen test; Gemini reviews what that leaves
   open. The user then receives one packet: the competing claims, the
   evidence, Gemini's assessment, and the exact decision needed. Skip Gemini
-  only when it is unavailable (as above, or quota below the wrapper floor),
+  only when it is unavailable (as above, or both routes refuse),
   and say so in that packet. Gemini's
   view is advisory; it never decides by vote, and the decision stays with the
   user. A question that is the user's to decide but on which the agents

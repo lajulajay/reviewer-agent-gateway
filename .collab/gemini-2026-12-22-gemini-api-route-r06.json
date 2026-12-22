@@ -1,0 +1,35 @@
+{
+  "conversation_id": "c15ed79f-0b2c-4c7e-a00b-1b2c19d58cbd",
+  "status": "SUCCESS",
+  "response": "R01-C2 is resolved.\n\nR02-C1 is resolved.\n\nR03-C1 is resolved.\n\nR04-C1 is resolved.\n\nThe discrepancy in `evidence.txt` (calls 1 and 2 settling at `$0.001593` and `$0.030093` despite `finishReason MAX_TOKENS`) is reconciled: those calls came from a separate probe script that bypassed `run()` and settled at reported usage directly. In `api-call.py`, `parse_gemini()` flags `reason == \"MAX_TOKENS\"` via `problem`, and `run()` retains the full `bound` reservation (`cost, note = bound, \"reply rejected: full bound kept\"`) before settling and exiting `70`.\n\nThe new production-path artifacts confirm end-to-end settlement through unmodified `run()` on the checked-in `routine` tier (`gemini-4-hydrogen`, `reasoning_effort` `medium`):\n- `production-ledger.txt` records reservation `8b14871d348040ea9bc3666fdcb6664b` for `250658` micro-USD and settlement of the same ID for `23225` micro-USD (`\"note\": \"usage\"`).\n- `production-meta.txt` records `523` `input_tokens`, `2992` `output_tokens`, `\"problem\": null`, and `\"cost_usd\": 0.023225`, matching `micro(523, 2992, cfg) = ceil(523 * 1.5 + 2992 * 7.5) = 23225` micro-USD.\n- `production-reply.txt` contains a complete review ending with the required attestation and a valid terminal verdict line, consistent with `reviewer-validate.py` acceptance and exit `0`.\n\nATTESTATION: all actionable findings and conditions are labeled.\nVERDICT: ACCEPT\n",
+  "duration_seconds": 17.459,
+  "num_turns": 1,
+  "usage": {
+    "input_tokens": 25959,
+    "output_tokens": 4637,
+    "thinking_tokens": 4184,
+    "cache_read_tokens": 0,
+    "total_tokens": 30596
+  },
+  "reviewer_metadata": {
+    "owner": "claude",
+    "authors": [],
+    "author_models": [
+      "claude-opus-5.6",
+      "claude-opus-5.5"
+    ],
+    "task": "",
+    "wrapper_revision": "9a9fc301c46c6a27c4d40aa93966c4253b07529c",
+    "cli": "agy",
+    "cli_version": "1.6.2",
+    "requested_model": "hard",
+    "preflight_selected_model": "gemini-4-hydrogen-high",
+    "resolved_models": [
+      "gemini-4-hydrogen-high"
+    ],
+    "conversation_id": "c15ed79f-0b2c-4c7e-a00b-1b2c19d58cbd",
+    "quota_remaining_before": 0.9699832201004028,
+    "denied_tool_calls": [],
+    "mechanical_checks": []
+  }
+}
